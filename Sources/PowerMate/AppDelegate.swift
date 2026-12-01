@@ -189,9 +189,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         // Follow volume and mute changes made outside the app (keyboard
-        // keys, other apps), so the LED never goes stale.
-        audioObserver.onChange = { [weak self] in
+        // keys, other apps), so the LED never goes stale. The app's own
+        // writes trigger this too: it only queues a probe read behind them
+        // (SystemVolumeController), and the LED refresh that follows the
+        // probe goes through the 80 ms throttle like every other one.
+        systemVolume.onStateChange = { [weak self] in
             self?.refreshLED(now: false)
+        }
+        systemVolume.onSettled = { [weak self] volume in
+            self?.feedbackVolume(Float32(volume), muted: false, tick: false)
+        }
+        audioObserver.onChange = { [weak self] in
+            self?.systemVolume.audioDidChange()
         }
         audioObserver.start()
 
@@ -265,6 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func systemDidWake() {
         ledIsPulsing = false
         led?.setPulsing(false)  // device state may be stale after sleep
+        systemVolume.invalidateCache()
         refreshLED(now: true)
     }
 
@@ -663,6 +673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.ledIsPulsing = false
             self.led?.setPulsing(false)
             self.led?.setPulseAsleep(self.defaults.bool(forKey: Pref.pulseWhileAsleep))
+            self.systemVolume.invalidateCache()
             self.refreshLED(now: true)
             self.showTransient("PowerMate")
             // Hidden one-shot test hook for the wedge heal path:
@@ -1006,22 +1017,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Runs in the HID report callback, once per count, so it must not
+    /// block: the controller hands the write to its background writer and
+    /// answers from cached state (SystemVolumeController.swift, AGENTS.md
+    /// pitfall 8). It writes the accumulated target, not current + step,
+    /// because the device rounds each write to its own levels.
     private func adjustVolume(bySteps steps: Double) {
-        guard let device = SystemAudio.defaultOutputDevice(),
-              let current = SystemAudio.volume(of: device)
-        else {
+        let step = activeProfile().stepValue ?? defaults.double(forKey: Pref.step)
+        guard let target = systemVolume.adjust(by: step * steps) else {
             showTransient("n/a")
             return
         }
-        if SystemAudio.isMuted(device) {
-            SystemAudio.setMuted(false, of: device)
-        }
-        let step = activeProfile().stepValue ?? defaults.double(forKey: Pref.step)
-        let newVolume = Float32(min(1, max(0, Double(current) + step * steps)))
-        SystemAudio.setVolume(newVolume, of: device)
-        feedbackVolume(newVolume, muted: false)
+        // Show the target at once; onSettled corrects it to what the device
+        // settled on once the last write's read-back arrives, if they differ.
+        feedbackVolume(Float32(target), muted: false)
         refreshLED(now: false)
     }
+
+    /// Main-thread only, like the rest of AppDelegate.
+    private lazy var systemVolume = SystemVolumeController(
+        io: .system,
+        defaultDevice: { [weak self] in
+            self?.audioObserver.device ?? SystemAudio.defaultOutputDevice()
+        })
 
     @available(macOS 14.4, *)
     private var appVolume: AppVolumeController {
@@ -1087,13 +1105,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func toggleMute() {
-        guard let device = SystemAudio.defaultOutputDevice() else {
+        // Goes through the volume writer so it lands after any knob write
+        // still queued; the LED reads the controller's optimistic state.
+        guard let result = systemVolume.toggleMute() else {
             showTransient("n/a")
             return
         }
-        let muted = !SystemAudio.isMuted(device)
-        SystemAudio.setMuted(muted, of: device)
-        feedbackVolume(SystemAudio.volume(of: device) ?? 0, muted: muted)
+        feedbackVolume(Float32(result.volume), muted: result.muted)
         refreshLED(now: true)
     }
 
@@ -1109,13 +1127,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Volume feedback: the floating HUD (or the menu bar readout when the
     /// HUD is disabled), plus the optional tick sound while turning.
-    private func feedbackVolume(_ volume: Float32, muted: Bool) {
+    private func feedbackVolume(_ volume: Float32, muted: Bool, tick playTick: Bool = true) {
         if hudEnabled {
             hud.show(volume: Float(volume), muted: muted)
         } else {
             showTransient(muted ? "Muted" : "\(Int((volume * 100).rounded()))%")
         }
-        if !muted, defaults.bool(forKey: Pref.tickSound),
+        if playTick, !muted, defaults.bool(forKey: Pref.tickSound),
            Date().timeIntervalSince(lastTick) > 0.15 {
             lastTick = Date()
             tick?.stop()
@@ -1177,20 +1195,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Uses the volume controller's cached volume and mute (the latest
+    /// target or read-back, kept current by the audio observer), so an LED
+    /// refresh during a turn makes no CoreAudio call. Only an empty cache
+    /// (launch, wake, a new output device) costs one synchronous read.
     private func desiredLEDState() -> LEDState {
         if isPaused { return .steady(0) }
         let pulseWhenMuted = defaults.bool(forKey: Pref.pulseWhenMuted)
-        let muted = SystemAudio.defaultOutputDevice().map(SystemAudio.isMuted) ?? false
-        switch defaults.integer(forKey: Pref.ledMode) {
+        let mode = defaults.integer(forKey: Pref.ledMode)
+        if mode == 2 { return .steady(0) }
+        let state = systemVolume.currentState()
+        let muted = state?.muted ?? false
+        switch mode {
         case 1:
             return muted && pulseWhenMuted ? .pulsing : .steady(200)
-        case 2:
-            return .steady(0)
         default:
             if muted { return pulseWhenMuted ? .pulsing : .steady(0) }
-            guard let device = SystemAudio.defaultOutputDevice(),
-                  let volume = SystemAudio.volume(of: device)
-            else { return .steady(0) }
+            guard let volume = state?.volume else { return .steady(0) }
             return .steady(UInt8(min(255, max(4, Int(volume * 255)))))
         }
     }

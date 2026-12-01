@@ -8,6 +8,11 @@ let package = Package(
         .executableTarget(
             name: "PowerMate",
             path: "Sources/PowerMate"
-        )
+        ),
+        .testTarget(
+            name: "PowerMateTests",
+            dependencies: ["PowerMate"],
+            path: "Tests/PowerMateTests"
+        ),
     ]
 )

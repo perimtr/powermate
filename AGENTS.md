@@ -78,6 +78,18 @@ All sources in Sources/PowerMate/:
   and never download anything. PRIVACY.md documents the request; keep
   the two in sync.
 - KnobAction.swift: action and mode enums with raw-string serialization.
+- VolumeTarget.swift: the running volume target behind volume-mode
+  rotation and Fine Volume (pitfall 8). Pure value type, unit-tested.
+- VolumeWriter.swift: the background volume writer (pitfall 8). One
+  serial queue, at most one CoreAudio operation in flight, latest volume
+  target wins; reads the device back after each operation and delivers
+  stamped readings to main in order. VolumeOpQueue is its pure,
+  unit-tested coalescing state machine; VolumeIO injects the device
+  access (VolumeIO.system in SystemAudio.swift).
+- SystemVolumeController.swift: main-thread side of system volume:
+  owns the VolumeTarget and the writer, tracks mute, and keeps cached
+  volume and mute for the HUD and LED. AppDelegate's adjustVolume,
+  toggleMute and desiredLEDState go through it.
 - Profiles.swift: Profile struct and ProfileStore (UserDefaults-backed
   per-app profile dictionaries).
 - VolumeHUD.swift: floating volume bezel (NSPanel + NSVisualEffectView).
@@ -246,6 +258,50 @@ and verified against real hardware:
    real wedge on 2026-10-22: it appeared seconds after launch, the
    first check caught it, the device re-seized 5 s after the
    re-enumeration, and the assertion did not return.
+8. Device volume quantization. Output devices round the volume scalar
+   to their own levels: the Studio Display XDR Speakers accept only
+   levels about 0.0125 to 0.0132 apart (measured 2026-11-30, evidence in
+   dist/jumpy-volume-2026-11-30/). Through 1.8 adjustVolume read the
+   device, added the step and wrote it back, so every 1% count moved a
+   whole level (about 1.25%, one turn swept the range) and any step
+   below half a level (Fine 0.5%, Fine Volume press-and-turn) rounded
+   back to the level just read and never moved. Since 1.9 AppDelegate
+   keeps a VolumeTarget that accumulates the requested steps and writes
+   the target, never deriving the next write from the rounded
+   read-back. It re-anchors to the device when there is no target, the
+   default output changed, more than 1.5 s passed since the last
+   adjustment, or the device no longer reads what we read back after
+   our last write (volume keys, another app; tolerance 0.001). The HUD
+   and menu bar readout show the read-back, so they match the system.
+   Verified on hardware: 40 x 0.005 moved 0.198 and returned exactly.
+   Write latency (same day, dist/knob-lag-2026-11-30/): on that device a
+   write that changes the level blocks a median 12.9 ms, max 30 ms, and
+   reads cost up to 54 ms while writes are in flight. The knob reports
+   every 8 ms, but with read, write and read-back per count on the main
+   thread (inside the HID callback) reports were handled a median 33 ms
+   apart, so fast turns queued behind CoreAudio: volume trailed the hand,
+   then lurched. Since 1.9 a count costs no CoreAudio call on main:
+   SystemVolumeController updates the target and hands it to
+   VolumeWriter, whose serial queue writes the newest target only (a
+   burst during one slow write becomes two writes, first and last; the
+   last target is always written) and delivers read-backs to main. The
+   device is read synchronously only to anchor (first count, 1.5 s idle,
+   device change, external change). Read-backs lag the target by design
+   and never move it. External changes are found by probes: each
+   SystemAudioObserver notification queues a plain read behind any write
+   in flight and compares it with the previous reading, so our own
+   writes never look external; readings carry the writer's sequence
+   stamp, so one older than the anchor is ignored. While a target of ours
+   is still queued the probe is skipped (the knob wins a simultaneous
+   volume key press; once it rests the next notification re-anchors).
+   Mute is cached: turning while muted queues an unmute ahead of the
+   volume write on the same queue; toggleMute also goes through it.
+   The HUD shows the target at once and the read-back when the last
+   write settles; the LED reads the cache (80 ms throttle unchanged).
+   Measured on hardware without the knob (dist/volume-writer-1.9-test/):
+   100 targets of 0.002 at 8 ms, then back, cost a median 0.003 ms per
+   submit on main (max 0.33 ms) and 74 to 82 device writes per 100; no
+   re-anchor; returned exactly to the start level.
 
 ## Data formats
 
@@ -292,6 +348,7 @@ design.
     make install    # replace /Applications/PowerMate.app (pkills first)
     make dmg        # package dist/PowerMate-<version>.dmg
     make release    # signed + notarized + stapled dmg (needs notary creds)
+    swift test      # unit tests (Tests/PowerMateTests, XCTest; no hardware)
 
 Signing: the Makefile auto-detects a "Developer ID Application"
 identity in the keychain and signs with it plus the hardened runtime
@@ -328,8 +385,11 @@ downstream surfaces that display small (the website lists products at
   "io.perimtr.powermate"' --level info` while relaunching. Expect
   "Registered as login item" (first run), "Device seized", "PowerMate
   connected", "LED control active", "Shortcuts available: N". Every raw
-  report is logged at info level (btn/delta, plus an echo suffix when a
-  report carries LED-state bytes), and a mute-triggered pulse logs
+  report is logged at info level ("report btn=.. delta=.. echo=..
+  lat=..ms", echo filled when a report carries LED-state bytes; lat is
+  milliseconds from the report's arrival timestamp to its handling on
+  the main thread, so values well above a few ms mean the main thread
+  is the bottleneck), and a mute-triggered pulse logs
   "pulse start speed=... waveform=...". Nothing is logged at debug:
   macOS 26 never surfaces this app's debug-level messages in log
   stream, so info is the floor for anything a recipe depends on.

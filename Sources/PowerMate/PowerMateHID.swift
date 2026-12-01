@@ -120,10 +120,15 @@ final class PowerMateHID {
         buttonIsDown = false
         rotatedWhileDown = false
 
+        // The timestamp variant hands over when the report arrived (mach
+        // absolute time), so the log can show how long it waited for the
+        // main thread before being handled.
         let context = Unmanaged.passUnretained(self).toOpaque()
-        IOHIDDeviceRegisterInputReportCallback(device, reportBuffer, 64, { context, _, _, _, _, report, length in
-            Unmanaged<PowerMateHID>.fromOpaque(context!).takeUnretainedValue().handleReport(report, length: length)
-        }, context)
+        IOHIDDeviceRegisterInputReportWithTimeStampCallback(
+            device, reportBuffer, 64, { context, _, _, _, _, report, length, timeStamp in
+                Unmanaged<PowerMateHID>.fromOpaque(context!).takeUnretainedValue()
+                    .handleReport(report, length: length, timeStamp: timeStamp)
+            }, context)
 
         logger.info("PowerMate connected")
         onConnect?(device)
@@ -183,16 +188,37 @@ final class PowerMateHID {
         }
     }
 
-    private func handleReport(_ report: UnsafeMutablePointer<UInt8>, length: CFIndex) {
+    /// mach_absolute_time ticks to nanoseconds: numer / denom.
+    private static let timebase: mach_timebase_info_data_t = {
+        var info = mach_timebase_info_data_t()
+        mach_timebase_info(&info)
+        return info
+    }()
+
+    /// Milliseconds from the report's timestamp (mach absolute time) until
+    /// now, or -1 when the timestamp is missing or in the future.
+    private static func latencyMilliseconds(since timeStamp: UInt64) -> Double {
+        let now = mach_absolute_time()
+        guard timeStamp != 0, now >= timeStamp else { return -1 }
+        let nanos = Double(now - timeStamp) * Double(timebase.numer) / Double(timebase.denom)
+        return nanos / 1_000_000
+    }
+
+    private func handleReport(
+        _ report: UnsafeMutablePointer<UInt8>, length: CFIndex, timeStamp: UInt64
+    ) {
+        let latency = Self.latencyMilliseconds(since: timeStamp)
         guard length >= 2 else { return }
         let pressed = report[0] & 0x01 != 0
         let delta = Int(Int8(bitPattern: report[1]))
         // Info level, not debug: macOS 26 never surfaces this process's
         // debug-level messages in log stream, and these lines are the only
         // view into what the knob sends. Bytes 2+ echo LED state when the
-        // report carries them.
+        // report carries them. lat is how long the report waited between
+        // its arrival timestamp and this handler (main thread backlog).
         let echo = (2..<length).map { String(format: "%02x", report[$0]) }.joined()
-        logger.info("report btn=\(report[0], privacy: .public) delta=\(delta, privacy: .public) echo=\(echo, privacy: .public)")
+        let lat = String(format: "%.1f", latency)
+        logger.info("report btn=\(report[0], privacy: .public) delta=\(delta, privacy: .public) echo=\(echo, privacy: .public) lat=\(lat, privacy: .public)ms")
 
         if delta != 0 {
             if buttonIsDown {

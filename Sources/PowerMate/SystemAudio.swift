@@ -7,7 +7,10 @@ enum SystemAudio {
     /// Elements to try, in order: the main (master) element, then stereo channels.
     fileprivate static let elements: [AudioObjectPropertyElement] = [kAudioObjectPropertyElementMain, 1, 2]
 
-    // Software-mute fallback for output devices without a hardware mute control.
+    // Software-mute fallback for output devices without a hardware mute
+    // control. Guarded by softwareMuteLock: since 1.9 setMuted runs on the
+    // VolumeWriter queue while isMuted is also called from the main thread.
+    private static let softwareMuteLock = NSLock()
     private static var softwareMuted = false
     private static var restoreVolume: Float32 = 0.5
 
@@ -69,22 +72,39 @@ enum SystemAudio {
 
     static func isMuted(_ device: AudioDeviceID) -> Bool {
         if let hardware = hardwareMute(device) { return hardware }
-        return softwareMuted
+        return withSoftwareMute { muted, _ in muted }
     }
 
+    /// Safe from any thread, but calls for one device should come from one
+    /// queue (the app sends them all through VolumeWriter).
     static func setMuted(_ muted: Bool, of device: AudioDeviceID) {
         if setHardwareMute(muted, device) {
-            softwareMuted = false
+            withSoftwareMute { flag, _ in flag = false }
             return
         }
         if muted {
-            restoreVolume = volume(of: device) ?? 0.5
+            let restore = volume(of: device) ?? 0.5
             setVolume(0, of: device)
-            softwareMuted = true
+            withSoftwareMute { flag, volume in
+                volume = restore
+                flag = true
+            }
         } else {
-            if softwareMuted { setVolume(restoreVolume, of: device) }
-            softwareMuted = false
+            let restore: Float32? = withSoftwareMute { flag, volume in
+                defer { flag = false }
+                return flag ? volume : nil
+            }
+            if let restore { setVolume(restore, of: device) }
         }
+    }
+
+    @discardableResult
+    private static func withSoftwareMute<T>(
+        _ body: (inout Bool, inout Float32) -> T
+    ) -> T {
+        softwareMuteLock.lock()
+        defer { softwareMuteLock.unlock() }
+        return body(&softwareMuted, &restoreVolume)
     }
 
     private static func hardwareMute(_ device: AudioDeviceID) -> Bool? {
@@ -202,13 +222,30 @@ enum SystemAudio {
     }
 }
 
+extension VolumeIO {
+    /// The real device access behind VolumeWriter.
+    static let system = VolumeIO(
+        setVolume: { device, value in SystemAudio.setVolume(Float32(value), of: device) },
+        setMuted: { device, muted in SystemAudio.setMuted(muted, of: device) },
+        readVolume: { device in SystemAudio.volume(of: device).map(Double.init) },
+        readMuted: { device in SystemAudio.isMuted(device) })
+}
+
 /// Watches the default output device and its volume/mute so the app can
 /// react to changes made anywhere (keyboard volume keys, other apps, the
 /// menu bar sound slider), not only to its own knob actions. Listeners are
 /// re-attached whenever the default device itself changes.
 final class SystemAudioObserver {
     /// Called on the main queue after any volume, mute, or device change.
+    /// The app's own writes trigger it too (one call per changed element).
     var onChange: (() -> Void)?
+
+    /// The default output device as of the last device-change notification,
+    /// so callers need not query CoreAudio for it on every knob count.
+    /// Main thread only, like every member here.
+    var device: AudioDeviceID? {
+        observedDevice == kAudioObjectUnknown ? nil : observedDevice
+    }
 
     private var observedDevice = AudioDeviceID(kAudioObjectUnknown)
     private var observedAddresses: [AudioObjectPropertyAddress] = []
