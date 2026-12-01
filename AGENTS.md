@@ -208,10 +208,22 @@ and verified against real hardware:
    closes the HID device and re-seizes it, with no USB bus reset
    (notice log "Stuck activity wedge detected", then "Device released
    for re-seize" and a fresh "Device seized" about a second later). If
-   the next check still sees the assertion re-arming, it escalates to
-   a USB re-enumeration ("Stuck activity wedge persists after
-   re-seize") and reconnects through normal hot-plug matching. Heals
-   are rate-limited to one per 10 min except for that one escalation.
+   the very next check still sees the assertion re-arming, it escalates
+   to a USB re-enumeration ("Stuck activity wedge persists after
+   re-seize") and reconnects through normal hot-plug matching. Since
+   1.8 that is the only escalation trigger: a flag set by the gentle
+   heal is consumed by the next check whatever it finds, so a wedge
+   that forms later, even minutes later, is new and gets the gentle
+   heal again. Gentle heals are not rate-limited beyond the 2 min
+   cadence; re-enumeration is limited to one per 10 min, and an
+   escalation due inside that window re-seizes again instead (notice
+   "... (rate limit); re-seizing again instead"). 1.7 escalated on any
+   wedge within 10 min of a gentle heal, which matters because wedges
+   are not only a publication-time event: on 2026-11-30 one formed two
+   seconds after real knob input on a knob attached and quiet for two
+   minutes. Released 1.7 caught that wedge at 20:10:09 and cleared it
+   by re-seize in 1.6 s, with input working afterwards and no
+   escalation.
    Why the gentle stage comes first (2026-10-22 and 23, macOS 27): the
    wedge formed within a minute or two of every device publication,
    whether an app launch, a physical replug, or the watchdog's own
@@ -355,7 +367,14 @@ downstream surfaces that display small (the website lists products at
   HID stack's, so it survives that cure, and about 2 min later the
   next check escalates: "Stuck activity wedge persists after
   re-seize", "PowerMate disconnected", and a re-seize. To exercise only
-  the gentle stage, stop the tool before that second check. The
+  the gentle stage, stop the tool before that second check. To test
+  escalation without a bus reset, first `defaults write
+  io.perimtr.powermate debugWedgeDryRunEscalation -bool true`: the
+  escalation then logs "debug: escalation dry run, re-enumeration
+  skipped" and updates state as a real one would, so a tool kept
+  running across two more checks shows a gentle heal and then the
+  rate-limit re-seize. The flag is not one-shot; delete it afterwards.
+  The
   watchdog's lines are logged at notice level, so unlike the rest of
   the app's output they also appear in `log show`.
 - Settings-window smoke test: `defaults write io.perimtr.powermate

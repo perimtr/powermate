@@ -125,14 +125,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Stuck activity wedge watchdog. While the device is seized the system
     // cannot legitimately be seeing knob activity, so a UserIsActive
     // assertion naming the PowerMate that keeps re-arming instead of
-    // draining is phantom input latched in the HID stack; re-enumerating
-    // the device is the only known cure. See AGENTS.md, item 7.
+    // draining is phantom input latched in the HID stack; re-publishing
+    // the device (re-seize first, re-enumeration if that fails) cures it.
+    // See AGENTS.md, item 7.
     private var wedgeTimer: Timer?
-    private var lastWedgeHeal = Date.distantPast
-    /// True when the last heal was the gentle release-and-re-seize. A wedge
-    /// seen again inside the rate-limit window then escalates to a USB
-    /// re-enumeration instead of waiting the window out.
-    private var lastWedgeHealWasGentle = false
+    private static let wedgeCheckInterval: TimeInterval = 120
+    private static let wedgeResample: TimeInterval = 15
+    /// Set by a gentle heal and cleared by the very next check, whatever
+    /// that check finds. Only a wedge still present at that check proves
+    /// the gentle heal failed and justifies escalating. A wide time window
+    /// is wrong here: on 2026-11-30 a wedge formed two seconds after real
+    /// knob input on a knob that had been attached and quiet for two
+    /// minutes, so wedges are not only a publication-time event, and two
+    /// independent ones a few minutes apart must each get the gentle heal.
+    private var gentleWedgeHealAt: Date?
+    /// Re-enumeration stays rate-limited to once per 10 minutes because it
+    /// can leave the knob's input dead until a physical replug.
+    private var lastWedgeReenumerate = Date.distantPast
 
     private static let sensitivities: [(title: String, step: Double)] = [
         ("Fine (0.5%)", 0.005),
@@ -173,7 +182,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         wireDeviceCallbacks()
         hid.start()
 
-        wedgeTimer = Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { [weak self] _ in
+        wedgeTimer = Timer.scheduledTimer(
+            withTimeInterval: Self.wedgeCheckInterval, repeats: true
+        ) { [weak self] _ in
             self?.checkForWedge()
         }
 
@@ -1218,30 +1229,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// re-seize it, no USB bus reset. That cleared a live wedge on macOS 27
     /// and seeded no new one, whereas re-enumeration re-publishes the USB
     /// device, which other USB monitors race the HID driver for and which
-    /// twice left the knob's input dead until a power cycle. If the wedge
-    /// is still re-arming at the next check, escalate to re-enumeration.
+    /// twice left the knob's input dead until a power cycle. Escalate to
+    /// re-enumeration only when the wedge is still re-arming at the first
+    /// check after a gentle heal; any other wedge is new and gets the
+    /// gentle heal, which needs no rate limit beyond the check cadence.
     private func checkForWedge() {
-        guard deviceConnected, hid.seized, led != nil else { return }
-        let sinceHeal = Date().timeIntervalSince(lastWedgeHeal)
-        let escalate = lastWedgeHealWasGentle && sinceHeal < 600
-        guard escalate || sinceHeal > 600,
+        // Consume the gentle-heal marker up front so it applies to this
+        // check alone. The time bound (one interval plus the re-sample plus
+        // margin) keeps a check delayed by sleep from counting as "next".
+        let healedAt = gentleWedgeHealAt
+        gentleWedgeHealAt = nil
+        let escalate = healedAt.map {
+            Date().timeIntervalSince($0) < Self.wedgeCheckInterval + 2 * Self.wedgeResample
+        } ?? false
+        guard deviceConnected, hid.seized, led != nil,
               let first = powerMateAssertionTimeLeft() else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.wedgeResample) { [weak self] in
             guard let self, self.deviceConnected, self.hid.seized,
                   let second = self.powerMateAssertionTimeLeft() else { return }
             // Draining is healthy; anything else means it was re-armed.
             guard second >= first else { return }
-            self.lastWedgeHeal = Date()
             if escalate {
-                self.lastWedgeHealWasGentle = false
+                if Date().timeIntervalSince(self.lastWedgeReenumerate) < 600 {
+                    // A second bus reset this soon is the risky path; keep
+                    // re-seizing instead and escalate again once the
+                    // limit has passed.
+                    logger.notice("Stuck activity wedge persists after re-seize, but the device was re-enumerated less than 10 minutes ago (rate limit); re-seizing again instead")
+                    self.healWedgeGently()
+                    return
+                }
+                self.lastWedgeReenumerate = Date()
                 logger.notice("Stuck activity wedge persists after re-seize; re-enumerating the device")
-                self.led?.reenumerate()
+                // Hidden test hook, not one-shot: verifies the escalation
+                // logic without a bus reset.
+                // defaults write io.perimtr.powermate debugWedgeDryRunEscalation -bool true
+                if self.defaults.bool(forKey: "debugWedgeDryRunEscalation") {
+                    logger.notice("debug: escalation dry run, re-enumeration skipped")
+                } else {
+                    self.led?.reenumerate()
+                }
             } else {
-                self.lastWedgeHealWasGentle = true
                 logger.notice("Stuck activity wedge detected (assertion re-arming while seized); releasing and re-seizing the device")
-                self.hid.reseize()
+                self.healWedgeGently()
             }
         }
+    }
+
+    private func healWedgeGently() {
+        gentleWedgeHealAt = Date()
+        hid.reseize()
     }
 
     // MARK: - Transient readout next to the menu bar icon
